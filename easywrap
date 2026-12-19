@@ -1,0 +1,380 @@
+#!/usr/bin/python3 -I
+"""Start a project-scoped OpenCode ACP worker for T3 on Linux."""
+
+import ctypes
+import hashlib
+import json
+import os
+import pwd
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from urllib.parse import quote
+
+
+VERSION = "0.1"
+DENY_OUTSIDE = {"action": "external_directory", "resource": "*", "effect": "deny"}
+WORKER_RULES = [{"action": "*", "resource": "*", "effect": "allow"}, DENY_OUTSIDE]
+BASE_CONFIG = {
+    "default_agent": "build",
+    # Search without OpenCode's one-minute consent question, which fails when unattended.
+    "websearch": {"provider": "random"},
+    "permissions": WORKER_RULES,
+    # Agent-specific rules take precedence over top-level defaults.
+    "agents": {
+        "build": {"permissions": WORKER_RULES},
+        "general": {"permissions": WORKER_RULES},
+        "explore": {"permissions": [{"action": "read", "resource": "*", "effect": "allow"}, DENY_OUTSIDE]},
+    },
+}
+
+
+def build_config(environ=os.environ):
+    config = dict(BASE_CONFIG)
+    if model := environ.get("EASYWRAP_MODEL", "").strip():
+        config["model"] = model
+    if providers := [p.strip() for p in environ.get("EASYWRAP_PROVIDERS", "").split(",") if p.strip()]:
+        config["enabled_providers"] = providers
+    return config
+
+
+def host_opencode_enabled(environ=os.environ):
+    raw = environ.get("EASYWRAP_HOST_OPENCODE", "").strip().lower()
+    if raw in ("", "1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    sys.exit("EASYWRAP_HOST_OPENCODE must be 0, 1, true, or false")
+
+
+def xdg_dir(environ, key, home, fallback):
+    value = environ.get(key, "")
+    path = Path(value) if value else None
+    return path if path and path.is_absolute() else home / fallback
+
+
+def ro_bind_file(args, source, target):
+    """Copy a regular host file into a read-only sandbox file via an open fd."""
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return
+    os.set_inheritable(fd, True)
+    args.extend(["--ro-bind-data", str(fd), target])
+
+
+def ro_bind_bytes(args, data, target, name="easywrap-data"):
+    """Bind in-memory bytes as a read-only sandbox file without touching host disk."""
+    fd = os.memfd_create(name, 0)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    args.extend(["--ro-bind-data", str(fd), target])
+
+
+def load_host_credentials(data_dir):
+    """Read legacy auth.json and active OpenCode v2 opencode.db credentials (no session history)."""
+    creds = {}
+    auth = data_dir / "opencode/auth.json"
+    try:
+        parsed = json.loads(auth.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            creds.update(parsed)
+    except (OSError, ValueError):
+        pass
+
+    db = data_dir / "opencode/opencode.db"
+    if db.is_file():
+        uri = f"file:{quote(str(db))}?mode=ro"
+        con = None
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=1.0)
+            rows = con.execute("SELECT integration_id, value FROM credential WHERE active = 1").fetchall()
+            for integration_id, value in rows:
+                try:
+                    creds[integration_id] = json.loads(value)
+                except (TypeError, ValueError):
+                    pass
+        except sqlite3.Error:
+            pass
+        finally:
+            if con is not None:
+                con.close()
+    return creds
+
+
+def sync_project_credentials(host_db, project_db):
+    """Refresh active credential rows in an already-initialized per-project opencode.db."""
+    if not host_db.is_file() or project_db.is_symlink() or not project_db.is_file():
+        return
+    src = dst = None
+    try:
+        src = sqlite3.connect(f"file:{quote(str(host_db))}?mode=ro", uri=True, timeout=1.0)
+        dst = sqlite3.connect(str(project_db), timeout=1.0)
+        src_cols = [r[1] for r in src.execute("PRAGMA table_info(credential)").fetchall()]
+        dst_cols = {r[1] for r in dst.execute("PRAGMA table_info(credential)").fetchall()}
+        cols = [c for c in src_cols if c in dst_cols]
+        if not cols or "integration_id" not in cols or "active" not in cols:
+            return
+        col_list = ", ".join(cols)
+        placeholders = ", ".join("?" for _ in cols)
+        rows = src.execute(f"SELECT {col_list} FROM credential WHERE active = 1").fetchall()
+        if rows:
+            idx = cols.index("integration_id")
+            ids = [(r[idx],) for r in rows]
+            with dst:
+                dst.executemany("DELETE FROM credential WHERE integration_id = ?", ids)
+                dst.executemany(f"INSERT OR REPLACE INTO credential ({col_list}) VALUES ({placeholders})", rows)
+    except sqlite3.Error:
+        pass
+    finally:
+        if src is not None:
+            src.close()
+        if dst is not None:
+            dst.close()
+
+
+def mount_opencode_files(args, home, enabled, state_data=None, environ=os.environ):
+    """Expose host OpenCode config and merged v2/legacy credentials read-only on fresh tmpfs."""
+    if not enabled:
+        return
+    config_dir = xdg_dir(environ, "XDG_CONFIG_HOME", home, ".config") / "opencode"
+    for name in ("opencode.json", "opencode.jsonc", "config.json"):
+        ro_bind_file(args, config_dir / name, f"/sandbox/.config/opencode/{name}")
+    data_dir = xdg_dir(environ, "XDG_DATA_HOME", home, ".local/share")
+    if creds := load_host_credentials(data_dir):
+        ro_bind_bytes(args, json.dumps(creds).encode("utf-8"),
+                      "/sandbox/.local/share/opencode/auth.json", "easywrap-auth")
+    if state_data is not None:
+        sync_project_credentials(data_dir / "opencode/opencode.db", state_data / "opencode.db")
+
+
+def mount_node(args, env, home, environ=os.environ):
+    nvm = home / ".nvm/versions/node"
+    node = environ.get("EASYWRAP_NODE") or shutil.which("node")
+    prefix = Path(node).resolve().parent.parent if node else None
+    # Compare real paths, so a symlinked HOME or ~/.nvm still matches.
+    in_nvm = prefix is not None and prefix.parent == nvm.resolve()
+    if environ.get("EASYWRAP_NODE") and (not Path(node).is_absolute() or not Path(node).is_file()
+                                       or not in_nvm):
+        sys.exit(f"EASYWRAP_NODE must name a Node binary under {nvm}")
+    if in_nvm:
+        args.extend(["--ro-bind", prefix, "/opt/node"])
+        env["PATH"] = "/opt/node/bin:" + env["PATH"]
+
+
+def mount_git(args, env, environ=os.environ):
+    for key, name in (("EASYWRAP_GIT_CONFIG", ".gitconfig"), ("EASYWRAP_GIT_CREDENTIALS", ".git-credentials")):
+        if source := environ.get(key):
+            if not Path(source).is_absolute() or not Path(source).is_file():
+                sys.exit(f"{key} must name an absolute file path")
+            args.extend(["--ro-bind", source, f"/sandbox/{name}"])
+    if environ.get("EASYWRAP_GIT_CREDENTIALS"):
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="store")
+
+
+def git_line(path):
+    # Don't follow a checkout-supplied link or wait on a FIFO during startup.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit("Expected a regular Git metadata file")
+        return os.fsdecode(file.read(8192)).removesuffix("\n")
+
+
+def worktree_metadata(project):
+    pointer = project / ".git"
+    if not pointer.is_file() or pointer.is_symlink():
+        return None
+    line = git_line(pointer)
+    entry = Path(line.removeprefix("gitdir: "))
+    # Require Git's reciprocal registration. A gitfile alone cannot authorize
+    # a host mount. Do not ask Git to run against an untrusted repo on the host.
+    if (line.startswith("gitdir: /") and entry.parent.name == "worktrees"
+            and entry.parent.parent.name == ".git" and entry.resolve() == entry
+            and git_line(entry / "gitdir") == str(pointer)
+            and git_line(entry / "commondir") == "../.."):
+        return entry.parent.parent
+    return None
+
+
+def bind_directory(args, source, target):
+    fd = os.open(source, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    os.set_inheritable(fd, True)
+    args.extend(["--bind-fd", str(fd), target])
+
+
+SYSTEM_DIRS = {"dev", "proc", "sys", "run", "etc", "usr", "sandbox", "var", "opt", "root",
+               "boot", "snap", "bin", "sbin", "lib", "lib32", "lib64", "libx32",
+               "efi", "nix", "gnu", "lost+found", "cdrom"}
+
+
+def is_account(name):
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def project_refusal(project, is_user=is_account):
+    """Return why a project path is refused, or None to allow it."""
+    parts = project.parts
+    # Drive mount areas. Allow a project on a drive, but not the whole drive.
+    if parts[1:3] == ("run", "media"):
+        drive_depth = 5  # /run/media/<user>/<drive> (udisks2 on Fedora and Arch)
+    elif parts[1] == "media":
+        # /media/<user>/<drive> (udisks2 on Debian and Ubuntu) or /media/<drive> (fstab)
+        # Treat any account name as a user folder, not only the current user's.
+        drive_depth = 4 if len(parts) > 2 and is_user(parts[2]) else 3
+    elif parts[1] in {"mnt", "srv"}:
+        drive_depth = 3  # /mnt/<drive>, /srv/<drive>
+    elif parts[1] in SYSTEM_DIRS:
+        return "Refusing to mount a system directory as a project"
+    else:
+        return None
+    if len(parts) <= drive_depth:
+        return "Refusing to mount a whole drive or mount folder. Select a project folder on it."
+    return None
+
+
+def mount_project(args, env, project, home, host_opencode):
+    # T3 can start provider discovery from / or HOME. Expose no host files there.
+    if project in (home, *home.parents, home / "Desktop", Path("/tmp"),
+                   Path("/opt/T3 Code"), Path("/opt/T3 Code (Beta)")):
+        if project != Path("/"):
+            args.extend(["--dir", project])
+        return
+    if refusal := project_refusal(project):
+        sys.exit(refusal)
+
+    # Keep resumable ACP history separate for each physical checkout, and keep
+    # opted-out launches separate so previously imported credentials cannot survive.
+    state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
+    if not state.is_absolute():
+        sys.exit("XDG_STATE_HOME must be absolute")
+    state = state.resolve()
+    bucket = state / "easywrap" if host_opencode else state / "easywrap/isolated"
+    data = bucket / hashlib.sha256(os.fsencode(project)).hexdigest()
+    if project in data.parents or (state / "easywrap").is_symlink() or data.parent.is_symlink():
+        sys.exit("Use an absolute XDG_STATE_HOME outside the project")
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep worker-writable state out of /sandbox/.local/share so auth.json mounts on fresh tmpfs.
+    bind_directory(args, data, "/sandbox/state")
+    env["OPENCODE_DB"] = "/sandbox/state/opencode.db"
+    common = worktree_metadata(project)
+    if common and project not in common.parents:
+        if common in project.parents:
+            sys.exit("Refusing a checkout inside its Git metadata")
+        bind_directory(args, common, common)
+    bind_directory(args, ".", project)
+    return data
+
+
+LIBC = ctypes.CDLL(None, use_errno=True)
+CREATE_RULESET, RESTRICT_SELF = 444, 446  # Linux x86-64 and arm64
+BWRAP = "/usr/bin/bwrap"
+
+
+def require_landlock():
+    """Fail before any setup when abstract socket scoping is unavailable."""
+    abi = LIBC.syscall(CREATE_RULESET, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+    if abi < 0:
+        error = ctypes.get_errno()
+        sys.exit(f"easywrap could not use Landlock: {os.strerror(error)}. "
+                 "It may be disabled in the kernel or blocked by a container or sandbox.")
+    if abi < 6:
+        sys.exit(f"easywrap needs Landlock ABI 6 (Linux 6.12 or later). This kernel provides ABI {abi}.")
+
+
+def require_bwrap():
+    """Explain the one setup the Landlock restriction cannot support.
+
+    NO_NEW_PRIVS (needed for Landlock) disables bwrap's setuid bit. That only
+    matters when the system also blocks unprivileged user namespaces.
+    """
+    if not os.path.isfile(BWRAP):
+        sys.exit(f"easywrap needs Bubblewrap at {BWRAP}")
+    if not os.stat(BWRAP).st_mode & stat.S_ISUID:
+        return
+    # Run bwrap itself with NO_NEW_PRIVS, as the real launch will.
+    probe = subprocess.run([BWRAP, "--unshare-user", "--ro-bind", "/", "/", "true"],
+                           preexec_fn=lambda: LIBC.prctl(38, 1, 0, 0, 0),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if probe.returncode != 0:
+        sys.exit(f"easywrap cannot use the setuid {BWRAP} under Landlock, and Bubblewrap "
+                 f"could not run without it: {probe.stderr.strip() or probe.returncode}")
+
+
+def block_host_abstract_sockets():
+    """Use Landlock to stop the sandbox connecting to host abstract sockets.
+
+    The network namespace is shared, so abstract Unix sockets such as X11's
+    @/tmp/.X11-unix/X0 bypass the filesystem view. Landlock ABI 6 scopes them
+    to sockets created inside the same domain.
+    """
+    # handled_access_fs, handled_access_net, scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+    attr = (ctypes.c_uint64 * 3)(0, 0, 1)
+    ruleset = LIBC.syscall(CREATE_RULESET, attr, ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
+    if ruleset < 0 or LIBC.prctl(38, 1, 0, 0, 0) != 0 or LIBC.syscall(RESTRICT_SELF, ruleset, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Landlock restriction failed")
+    os.close(ruleset)
+
+
+def main():
+    if sys.argv[1:] == ["--version"]:
+        print(f"easywrap v{VERSION}")
+        return
+    if len(sys.argv) != 1:
+        sys.exit("easywrap takes no arguments. Use it as a local ACP command.")
+    require_landlock()
+    require_bwrap()
+
+    home = Path.home()
+    project = Path.cwd()
+    binary = Path(os.environ.get("EASYWRAP_OPENCODE", home / ".opencode/bin/opencode"))
+    if not binary.is_absolute() or not binary.is_file():
+        sys.exit("Set EASYWRAP_OPENCODE to the absolute path of the OpenCode executable.")
+
+    args = [
+        BWRAP, "--unshare-user", "--unshare-pid", "--unshare-ipc",
+        "--unshare-uts", "--disable-userns", "--new-session", "--die-with-parent",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--tmpfs", "/sandbox", "--ro-bind", binary, "/opt/opencode",
+    ]
+    # T3 Desktop launches its stdio MCP bridge from the installed app.
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives",
+                 "/opt/T3 Code", "/opt/T3 Code (Beta)",
+                 "/etc/ld.so.cache", "/etc/ssl/certs", "/etc/hosts", "/etc/resolv.conf",
+                 "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"):
+        if Path(path).exists():
+            args.extend(["--ro-bind", path, path])
+
+    env = {
+        "HOME": "/sandbox", "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "SHELL": "/bin/bash", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
+        "OPENCODE_CONFIG_CONTENT": json.dumps(build_config()),
+    }
+    host_opencode = host_opencode_enabled()
+    mount_node(args, env, home)
+    mount_git(args, env)
+    state_data = mount_project(args, env, project, home, host_opencode)
+    mount_opencode_files(args, home, host_opencode, state_data)
+    args.extend(["--remount-ro", "/", "--chdir", project, "--", "/opt/opencode", "acp"])
+    block_host_abstract_sockets()
+    os.execve(args[0], args, env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OSError as error:
+        sys.exit(f"easywrap could not start the sandbox: {error}")
