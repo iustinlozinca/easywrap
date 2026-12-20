@@ -15,7 +15,7 @@ import sys
 from urllib.parse import quote
 
 
-VERSION = "0.1"
+VERSION = "0.1.1"
 DENY_OUTSIDE = {"action": "external_directory", "resource": "*", "effect": "deny"}
 WORKER_RULES = [{"action": "*", "resource": "*", "effect": "allow"}, DENY_OUTSIDE]
 BASE_CONFIG = {
@@ -30,6 +30,32 @@ BASE_CONFIG = {
         "explore": {"permissions": [{"action": "read", "resource": "*", "effect": "allow"}, DENY_OUTSIDE]},
     },
 }
+
+
+SETTINGS = {"EASYWRAP_OPENCODE", "EASYWRAP_HOST_OPENCODE", "EASYWRAP_MODEL", "EASYWRAP_PROVIDERS",
+            "EASYWRAP_NODE", "EASYWRAP_GIT_CONFIG", "EASYWRAP_GIT_CREDENTIALS"}
+
+
+def load_settings_file(environ, home):
+    """Fill unset EASYWRAP_* variables from $XDG_CONFIG_HOME/easywrap/env.
+
+    T3 cannot pass environment variables to a local ACP command, so this host
+    file (outside every sandbox) is the way to configure easywrap from T3.
+    """
+    path = xdg_dir(environ, "XDG_CONFIG_HOME", home, ".config") / "easywrap/env"
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or key not in SETTINGS:
+            sys.exit(f"{path}:{number}: expected one of {', '.join(sorted(SETTINGS))} as KEY=VALUE")
+        environ.setdefault(key, value)
 
 
 def build_config(environ=os.environ):
@@ -339,6 +365,7 @@ def main():
     require_bwrap()
 
     home = Path.home()
+    load_settings_file(os.environ, home)
     project = Path.cwd()
     binary = Path(os.environ.get("EASYWRAP_OPENCODE", home / ".opencode/bin/opencode"))
     if not binary.is_absolute() or not binary.is_file():

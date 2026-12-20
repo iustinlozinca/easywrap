@@ -352,6 +352,26 @@ test ! -e "$HOME/.local/share/opencode/opencode.db"
         self.assertEqual(json.loads(synced["github-copilot"])["access"], "tok")
         self.assertNotIn("inactive", synced)
 
+    def test_settings_file(self):
+        load = LAUNCHER_CODE["load_settings_file"]
+        cfg = self.base / ".config/easywrap"
+        cfg.mkdir(parents=True)
+        (cfg / "env").write_text("# comment\n\nEASYWRAP_PROVIDERS = opencode,google\nEASYWRAP_MODEL=from/file\n")
+        environ = {"EASYWRAP_MODEL": "from/env"}
+        load(environ, self.base)
+        self.assertEqual(environ, {"EASYWRAP_PROVIDERS": "opencode,google", "EASYWRAP_MODEL": "from/env"})
+        load(environ := {}, self.base / "missing")  # no file is fine
+        self.assertEqual(environ, {})
+        for bad in ("EASYWRAP_TYPO=1", "PATH=/tmp", "EASYWRAP_MODEL"):
+            (cfg / "env").write_text(bad + "\n")
+            with self.assertRaises(SystemExit, msg=bad):
+                load({}, self.base)
+        # The launcher reads the file: an invalid value from it stops startup.
+        (cfg / "env").write_text("EASYWRAP_HOST_OPENCODE=off\n")
+        result = subprocess.run([LAUNCHER], cwd=self.project, env=self.env, timeout=5, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"EASYWRAP_HOST_OPENCODE must be", result.stderr)
+
     def test_host_opencode_opt_out_validation(self):
         for bad in ("off", "disable", "O", "yes", "2"):
             result = subprocess.run([LAUNCHER], cwd=self.project, timeout=5, capture_output=True,
